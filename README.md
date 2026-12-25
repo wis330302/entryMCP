@@ -19,6 +19,7 @@ MCP 클라이언트 ──stdio── server_bridge.mjs ──WebSocket(127.0.0.
 | `authoring-tools.mjs` | 편집 도구 정의와 안내문 |
 | `bridge_runtime.mjs` | 확장과의 로컬 WebSocket 연결 |
 | `project.mjs` | `.ent` 읽기, 작품 해시·변경 경로 비교 |
+| `project_transfer.mjs` | 큰 작품을 바뀐 조각만 받아 되살리기 |
 | `extension/` | 엔트리 탭 안에서 실제로 읽고 쓰는 Chrome 확장(MV3) |
 | `pair.mjs` | 서버와 확장이 공유하는 연결 비밀값 만들기 |
 | `perf.mjs` | 엔트리 탭의 플레이 기록 켜기·회수(읽기 전용) |
@@ -78,12 +79,13 @@ codex mcp add personalEntry -- node <경로>/server_bridge.mjs
 ## 사람과 같이 편집할 때
 
 - 사용자는 MCP가 작업하는 동안에도 같은 작품을 계속 고칠 수 있습니다. 작품 전체 해시 조건은 없습니다. 블록 고치기(`patch_blocks`)·끼워 넣기(`insert_blocks`)·오브젝트 속성·변수·신호 편집은 편집하는 순간의 편집기 상태에 그대로 적용되므로, 다른 오브젝트나 같은 오브젝트의 다른 스레드에서 사용자가 한 변경은 남습니다.
+- MCP 편집은 사용자가 지금 무엇을 하는지에 묶이지 않습니다. 사용자가 작품을 실행 중이어도 `entry_edit`·`entry_script`·업로드가 됩니다. 엔트리는 정지할 때 실행 시작 때 찍어 둔 위치·크기·변수 값으로 되돌리므로, 실행 중 편집은 바꾼 값만 그 찍어 둔 값에도 넣어 정지 뒤에도 남깁니다. `add_object`·`order_objects`는 `sceneId`로 다른 장면에 바로 넣고, 사용자가 보는 장면과 선택한 오브젝트는 옮기지 않습니다. 작업판은 사용자가 열어 둔 오브젝트를 고칠 때만 다시 그립니다. `entry_undo`와 `select_scene`만 정지가 필요합니다.
 - 목록을 통째로 바꾸는 작업(`set_script`, `set_function`, `set_pictures`, `set_sounds`)만 그 대상의 버전을 `expectedVersions`로 받습니다. 키는 `script:<오브젝트>`, `function:<함수>`, `pictures:<오브젝트>`, `sounds:<오브젝트>`이고 값은 `entry_context`(`objects[].versions`, `functions[].version`)나 `entry_script`(`version`)에서 읽습니다. 읽은 뒤 사용자가 그 대상을 고쳤으면 덮어쓰지 않고 `TARGET_CHANGED`로 거절합니다.
 - 편집 적용과 대상 밖 변경 검사는 페이지에서 기다림 없이 한 번에 돌아, 그 사이에 사용자 조작이 끼어들지 않습니다. 같은 블록의 같은 칸을 사용자와 MCP가 둘 다 고치면 나중에 쓴 쪽이 남습니다.
 - `entry_undo`는 되돌리기 목록 맨 위가 MCP 편집일 때만 동작합니다. 그 뒤에 사용자가 무언가 했으면 사용자 작업을 지키려고 거절합니다.
 - `applied:true`는 그 순간 편집기에 들어갔다는 뜻입니다. 뒤에 Ctrl+Z나 다른 도구가 되돌릴 수 있으므로, 사라진 편집은 다음 `entry_context`·`entry_edit`·`entry_checkpoint`의 `revertedEdits`로 한 번 알립니다. `cause:"undo"`는 되돌리기, `"external"`은 그 밖의 원인입니다. 그림·소리 목록 변경은 이 알림 대상이 아닙니다.
 - 편집 뒤에는 엔트리 명령과 같은 변경 신호를 보냅니다. 편집기 변경을 지켜보는 다른 확장(예: 실시간 공동 편집)도 이 신호로 편집을 알아챌 수 있습니다.
-- `remove_object`는 어느 장면의 오브젝트든 지웁니다. `add_object`와 `order_objects`는 지금 장면 기준이라, 다른 장면에는 `entry_control(action:"select_scene", sceneId)`로 옮긴 뒤 씁니다. 이때 사용자가 보는 장면도 같이 옮겨집니다.
+- `remove_object`는 어느 장면의 오브젝트든 지웁니다. `add_object`와 `order_objects`는 `sceneId`를 주면 그 장면에, 안 주면 사용자가 지금 연 장면에 들어갑니다.
 - 해시는 표의 `updated`와 행 `key`를 뺍니다. 작품을 다시 불러올 때 새로 정해지는 값이라 내용이 아닙니다.
 - `entry_edit`는 바뀐 스레드만 바꾸고 최대 45초 기다립니다. 그래도 넘기면 `PENDING`과 `requestId`를 돌려줍니다. 페이지에서는 편집이 계속 돌기 때문에 같은 편집을 다시 보내면 안 됩니다. 다음 `entry_context`의 `lastEdits`에서 그 `requestId`의 `applied`를 확인합니다. 번호가 아예 없으면 편집이 페이지에 닿지 않았거나 탭이 새로 열린 것이니, `entry_diff_checkpoint`로 함께 받은 체크포인트와 비교한 뒤 정합니다.
 - 체크포인트와 편집 전 백업은 작품 전체를 브리지 메시지 하나로 받습니다. 상한을 넘으면 그 요청만 `BRIDGE_MESSAGE_TOO_LARGE`로 실패하고 서버는 계속 돕니다.

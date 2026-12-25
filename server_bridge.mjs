@@ -7,6 +7,7 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
 import { EntryBrowserBridge } from './bridge_runtime.mjs';
 import { changedPaths, hashProject, hashRawProject, hashScriptMaskedProject, readEntProject, summarizeProject } from './project.mjs';
+import { ProjectTransfer } from './project_transfer.mjs';
 import { ENTRY_INSTRUCTIONS, registerAuthoringTools } from './authoring-tools.mjs';
 
 const OUTPUT_DIR = process.env.ENTRY_MCP_OUTPUT || join(process.env.LOCALAPPDATA || tmpdir(), 'EntryPersonalMCP');
@@ -22,18 +23,22 @@ const guarded = (fn) => async (args) => {
   catch (error) { return response({ status: 'BLOCKED', error: String(error?.message || error), nextStep: 'Use entry_help.recovery and entry_context. Do not retry a write without re-reading the project.' }); }
 };
 
-async function project() { return JSON.parse(await bridge.request('snapshot')); }
+const transfer = new ProjectTransfer();
+async function project() {
+  const { known, receive } = transfer.request();
+  return receive(await bridge.request('snapshot', { known }));
+}
 async function checkpoint(value) {
-  const hash = hashProject(value);
+  const hash = transfer.hash(value);
   const dir = join(OUTPUT_DIR, 'snapshots');
   await mkdir(dir, { recursive: true });
   const path = join(dir, `${hash}.json`);
-  await writeFile(path, JSON.stringify(value, null, 2));
+  await writeFile(path, transfer.file(value));
   return { hash, path };
 }
 
 const server = new McpServer({ name: 'personal-entry-bridge', version: '0.2.0' }, { instructions: ENTRY_INSTRUCTIONS });
-registerAuthoringTools(server, { bridge, guarded, project, checkpoint });
+registerAuthoringTools(server, { bridge, guarded, project, checkpoint, transfer });
 
 server.registerTool('entry_tabs', {
   description: 'List Entry editor tabs in your usual Chrome profile through the paired extension.',
@@ -73,7 +78,7 @@ server.registerTool('entry_collider_tab_probe', {
 }));
 
 server.registerTool('entry_project', {
-  description: 'Read a stopped project summary or one persisted section without editing.',
+  description: 'Read a project summary or one persisted section without editing. While the user runs the project, positions and variable values are the ones Entry returns to on stop.',
   inputSchema: z.object({ section: z.enum(['summary', 'objects', 'scenes', 'variables', 'messages', 'functions', 'tables']).default('summary'), id: z.string().optional() }),
 }, guarded(async ({ section, id }) => {
   const value = await project();
@@ -84,12 +89,12 @@ server.registerTool('entry_project', {
 }));
 
 server.registerTool('entry_block_schema', {
-  description: 'Find LIVE native or plugin blocks by query (English type-name fragment, e.g. move, shape, key, scene, list), or inspect an exact type. paramsKeyMap gives the named fields for entry_edit; params gives dropdown choices and statements gives branch slots. Never guess Entry parameter indices.',
+  description: 'Find LIVE native or plugin blocks by query (English type-name fragment, e.g. move, shape, key, scene, list, or text shown on the block such as a Korean plugin label), or inspect an exact type. Listings return templates (block text) for each type. Plugin blocks: insert the public type the palette shows (func_ers0 + 28 characters); EntryRoot binds it to the object it was placed in after the edit, like a palette drop. paramsKeyMap gives the named fields for entry_edit; params gives dropdown choices and statements gives branch slots. Never guess Entry parameter indices.',
   inputSchema: z.object({ type: z.string().optional(), query: z.string().optional(), offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(100).default(50) }),
 }, guarded(async (args) => ({ status: 'PASS', ...(await bridge.request('blockSchema', args)) })));
 
 server.registerTool('entry_checkpoint', {
-  description: 'Save the stopped Entry project JSON locally and return its hash.',
+  description: 'Save the Entry project JSON locally and return its hash. While running, it saves the values Entry returns to on stop.',
   inputSchema: z.object({}),
 }, guarded(async () => {
   const value = await project();

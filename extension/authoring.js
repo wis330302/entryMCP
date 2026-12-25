@@ -4,6 +4,11 @@ async function entryAuthoringAction(method, args) {
     if (location.hostname !== 'playentry.org' || !location.pathname.startsWith('/ws/')) throw Error('NOT_ENTRY_EDITOR');
     if (!window.Entry?.container || !Entry.engine) throw Error('ENTRY_NOT_READY');
     const clone = value => JSON.parse(JSON.stringify(value));
+    // ★그림·소리 칸 목록은 엔트리가 저장할 때 쓰는 함수에서 그대로 읽는다(편집기가 만드는 모양과 같게).
+    const entryKeys = kind => Object.keys((kind==='sound'?Entry.getSoundsJSON:Entry.getPicturesJSON)([{}])[0]);
+    // ★편집기의 그림 올리기 창과 같은 처리: 서버 응답을 그대로 받아 이름·새 id만 정하고, 줄인 크기(dimension.resized)가 있으면 그걸 쓴다.
+    const uploadedPicture = (p, name) => {const pic=clone(p);pic.name=name;pic.id=Entry.generateHash();if(pic.dimension?.resized)pic.dimension=pic.dimension.resized;pic.imageType=pic.imageType||'png';
+      const out={};for(const k of entryKeys('picture'))if(pic[k]!==undefined)out[k]=pic[k];return out;};
     const stopped = () => { if (Entry.engine.state !== 'stop') throw Error('EDITOR_RUNNING: call entry_control with action stop, then entry_context again'); };
     // ★글 코딩 화면은 실행할 때 화면의 글로 코드를 다시 불러오므로, 그동안 바꾼 블록이 조용히 사라진다.
     const blockMode = () => { const vim=Entry.Workspace?.MODE_VIMBOARD; if (vim!==undefined&&Entry.getMainWS?.()?.getMode?.()===vim) throw Error('TEXT_CODING_MODE: the editor is in text coding mode (a failed switch can leave it there while blocks are shown); Entry reloads code from the text when it runs, so block edits would be lost. Ask the user to switch the editor to block coding, then entry_context again'); };
@@ -15,13 +20,51 @@ async function entryAuthoringAction(method, args) {
     // ★읽기 결과는 키 순서가 바뀌어 돌아올 수 있고, 크롬은 확장이 넘기는 인자에서 값이 null인 객체 칸을 뺀다. 둘 다 무시하고 비교한다.
     const sorted=v=>JSON.stringify(v,(k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.keys(x).sort().reduce((o,key)=>(x[key]!==null&&(o[key]=x[key]),o),{}):x);
     // ★EntryRoot 저장 변환이 내보낼 때마다 새로 붙이는 zs_ 번호는 비교에서 뺀다(project.mjs maskGeneratedIds와 같은 규칙).
-    const mask = value => {if(!value||typeof value!=='object')return value;const text=t=>typeof t==='string'?t.replace(/"(zcol)?zs_[0-9a-z]+"/g,'"$1zs_"'):t;const out={...value};
+    const mask = value => {if(!value||typeof value!=='object')return value;const text=t=>typeof t==='string'&&t.includes('zs_')?t.replace(/"(zcol)?zs_[0-9a-z]+"/g,'"$1zs_"'):t;const out={...value};
       if(Array.isArray(value.objects))out.objects=value.objects.map(o=>typeof o?.script==='string'?{...o,script:text(o.script)}:o);
       if(Array.isArray(value.functions))out.functions=value.functions.map(f=>typeof f?.content==='string'?{...f,content:text(f.content)}:f);
       if(Array.isArray(value.variables))out.variables=value.variables.map(v=>Array.isArray(v?.array)?{...v,array:v.array.map(i=>typeof i?.data==='string'?{...i,data:text(i.data)}:i)}:v);
       // ★표의 updated와 행 key는 작품을 다시 불러올 때 새로 정해지는 값이라 내용 비교에서 뺀다(project.mjs maskGeneratedIds와 같은 규칙).
       if(Array.isArray(value.tables))out.tables=value.tables.map(t=>{if(!t||typeof t!=='object')return t;const {updated,...rest}=t;return Array.isArray(t.data)?{...rest,data:t.data.map(i=>{if(!i||typeof i!=='object')return i;const {key,...row}=i;return row;})}:rest;});return out;};
-    const exported = () => mask(Entry.exportProject({}));
+    // ★작품 대부분은 편집 사이에 그대로다. Code.toJSON이 읽는 값을 지난번과 하나씩 견줘 전부 같을 때만 그때의 글을 다시 쓴다(신호·표시로 추측하지 않음).
+    const cache=window.__pemCodeCache1||={codes:new WeakMap(),tokens:new Map(),BLOCK:{},THREAD:{},LIST:{},RECORD:{},JSON_TEXT:{},END:{}};
+    const scan=(code,prev)=>{let out=prev?null:[],at=0;
+      const put=v=>{if(out){out.push(v);return;}if(at<prev.length&&prev[at]===v){at++;return;}out=prev.slice(0,at);out.push(v);};
+      const value=v=>{
+        if(v===null||typeof v!=='object'){put(v);return;}
+        if(v instanceof Entry.Block){put(cache.BLOCK);const d=v.data;
+          for(const k in d){if(k==='view'||k==='thread'||k==='events')continue;put(k);value(d[k]);}
+          value(v._backupParams);value(v._comment);put(cache.END);return;}
+        if(v instanceof Entry.Thread){const list=v._data;put(cache.THREAD);put(list.length);for(let i=0;i<list.length;i++)value(list[i]);return;}
+        if(typeof v.toJSON==='function'){put(cache.JSON_TEXT);put(JSON.stringify(v.toJSON()));return;}
+        if(Array.isArray(v)){put(cache.LIST);put(v.length);for(let i=0;i<v.length;i++)value(v[i]);return;}
+        const keys=Object.keys(v);put(cache.RECORD);put(keys.length);for(const k of keys){put(k);value(v[k]);}};
+      for(const thread of code.getThreads())value(thread);
+      if(!out&&at!==prev.length)out=prev.slice(0,at);
+      return out;};
+    // hold()와 release() 사이에는 다시 훑지 않는다. 내보내기는 살아 있는 코드를 고칠 수 있어 이 구간에 넣지 않는다.
+    let held=null;const hold=()=>{held=new Set();},release=()=>{held=null;};
+    const cacheable=code=>typeof Entry.Code==='function'&&typeof Entry.Block==='function'&&typeof Entry.Thread==='function'
+      &&code instanceof Entry.Code&&(!Object.prototype.hasOwnProperty.call(code,'stringify')||code.stringify.pemCache===true);
+    const remembered=code=>{let rec=cache.codes.get(code);if(rec&&held?.has(code))return rec;
+      const makers=[Entry.Code.prototype.stringify,code.toJSON,code.getThreads,Entry.Thread.prototype.toJSON,Entry.Block.prototype.toJSON];
+      if(rec&&makers.some((f,i)=>f!==rec.makers[i]))rec=null;
+      const values=scan(code,rec?.values);
+      if(values){rec={makers,values,text:Entry.Code.prototype.stringify.call(code),print:null};cache.codes.set(code,rec);}
+      held?.add(code);return rec;};
+    const codeText=code=>cacheable(code)?remembered(code).text:JSON.stringify(code.toJSON());
+    const readCode=code=>JSON.parse(codeText(code));
+    // ★내보내기 자체(다른 확장이 감싼 변환 포함)는 그대로 부르고, 그 안의 코드 글 만들기만 재사용한다.
+    const withCodeCache=(fn,only)=>{const set=[];
+      try{
+        if(typeof Entry.Code==='function')for(const code of only||[...Entry.container.getAllObjects().map(o=>o.script),...Object.values(Entry.variableContainer?.functions_||{}).map(f=>f.content)]){
+          if(!cacheable(code))continue;
+          const own=function(excluded){return excluded===undefined?remembered(this).text:Entry.Code.prototype.stringify.apply(this,arguments);};
+          own.pemCache=true;code.stringify=own;set.push([code,own]);}
+        return fn();
+      }finally{for(const [code,own] of set)if(code.stringify===own)delete code.stringify;}};
+    const rawExport=()=>withCodeCache(()=>Entry.exportProject({}));
+    const exported = () => mask(rawExport());
     // ★작품 전체를 문자열 하나로 만들지 않고 JSON.stringify와 똑같은 글을 조각으로 흘려 SHA-256을 잰다(서버 hashProject와 같은 값, 큰 작품에서 탭 메모리 절약)
     const sha256=()=>{const K=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
         0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
@@ -60,28 +103,61 @@ async function entryAuthoringAction(method, args) {
         pictureId:o.entity.picture?.id || null,pictureIndex:o.pictures.indexOf(o.entity.picture)+1}))});
     // ★applied:true를 돌려준 뒤에도 Ctrl+Z나 작품을 다시 불러오는 다른 도구가 편집을 되돌릴 수 있다. 다음 호출에서 알리도록 탭에 기록해 둔다.
     const journal=window.__pemEditJournal||=[];
-    const liveVariable=id=>{const vc=Entry.variableContainer;return [...vc.variables_,...vc.lists_].find(v=>v.toJSON().id===id);};
-    const print=value=>{const text=JSON.stringify(value)??'';let h=2166136261;for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);return h>>>0;};
+    // toJSON은 리스트 칸을 전부 복사하므로 번호만 볼 때는 부르지 않는다.
+    const idOf=v=>v.id_??v.toJSON().id;
+    const liveVariable=id=>{const vc=Entry.variableContainer;return [...vc.variables_,...vc.lists_].find(v=>idOf(v)===id);};
+    const textPrint=text=>{let h=2166136261;for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);return h>>>0;};
+    const print=value=>textPrint(JSON.stringify(value)??'');
+    const codePrint=code=>{if(!cacheable(code))return print(code.toJSON());const rec=remembered(code);return rec.print??=textPrint(rec.text);};
+    const codeTag=code=>{const rec=cacheable(code)?remembered(code):null,text=rec?rec.text:JSON.stringify(code.toJSON()),n=rec?(rec.print??=textPrint(text)):textPrint(text);
+      return `${n.toString(16)}.${text.length.toString(16)}`;};
     // ★사용자와 동시에 고칠 수 있게 작품 전체 해시 대신 대상 하나의 버전만 본다. 키: script:<오브젝트>, function:<함수>, pictures:<오브젝트>, sounds:<오브젝트>.
     const version=key=>{const i=String(key).indexOf(':'),kind=key.slice(0,i),id=key.slice(i+1),vc=Entry.variableContainer;
       if(i<1||!['script','function','pictures','sounds'].includes(kind))throw Error(`UNKNOWN_VERSION_KEY: ${key}; use script:, function:, pictures: or sounds:`);
       const tag=value=>{const text=JSON.stringify(value)??'';return `${print(value).toString(16)}.${text.length.toString(16)}`;};
-      if(kind==='function'){const f=vc.getFunction(id);return f?tag(f.content.toJSON()):null;}
-      const o=Entry.container.getObject(id);if(!o)return null;if(kind==='script')return tag(o.script.toJSON());
+      if(kind==='function'){const f=vc.getFunction(id);return f?codeTag(f.content):null;}
+      const o=Entry.container.getObject(id);if(!o)return null;if(kind==='script')return codeTag(o.script);
       return tag((kind==='pictures'?o.pictures:o.sounds).map(({id,name,filename,fileurl,imageType,dimension,ext,duration})=>[id,name,filename,fileurl,imageType,dimension,ext,duration]));};
+    // prints: 기록과 견줄 지문, roots: 스레드 머리 번호
     const parts=(kind,id)=>{const vc=Entry.variableContainer;
-      if(kind==='object'){const o=Entry.container.getObject(id);if(!o)return null;const {name,rotateMethod,entity}=o.toJSON();return [o.script.toJSON(),{name,rotateMethod,entity}];}
-      if(kind==='function'){const f=vc.getFunction(id);return f?[f.content.toJSON()]:null;}
-      if(kind==='variable'){const v=liveVariable(id);return v?[v.toJSON()]:null;}
-      const m=vc.getMessage(id);return m?[{id:m.id,name:m.name}]:null;};
+      if(kind==='object'){const o=Entry.container.getObject(id);if(!o)return null;const {name,rotateMethod,entity}=withCodeCache(()=>o.toJSON(),[o.script]);
+        return {prints:[codePrint(o.script),print({name,rotateMethod,entity})],roots:o.script.getThreads().map(t=>t.getFirstBlock?.()?.id)};}
+      if(kind==='function'){const f=vc.getFunction(id);return f?{prints:[codePrint(f.content)]}:null;}
+      if(kind==='variable'){const v=liveVariable(id);return v?{prints:[print(v.toJSON())]}:null;}
+      const m=vc.getMessage(id);return m?{prints:[print({id:m.id,name:m.name})]}:null;};
     const revertedEdits=()=>{const out=[];
       for(const edit of journal){const items=[];
         edit.checks=edit.checks.filter(c=>{const now=parts(c.kind,c.id);
-          const state=c.absent?(now?'returned':null):!now?'missing':c.before?.some((p,i)=>p!==c.after[i]&&print(now[i])===p)?'reverted':c.roots?.some(r=>!now[0].some(t=>t[0]?.id===r))?'threads_missing':null;
+          const state=c.absent?(now?'returned':null):!now?'missing':c.before?.some((p,i)=>p!==c.after[i]&&now.prints[i]===p)?'reverted':c.roots?.some(r=>!now.roots.includes(r))?'threads_missing':null;
           if(state)items.push({kind:c.kind,id:c.id,state});return !state;});
         if(items.length)out.push({appliedAt:edit.at,afterHash:edit.afterHash,cause:edit.undone?'undo':'external',items:items.slice(0,50)});}
       journal.splice(0,journal.length,...journal.filter(e=>e.checks.length));return out;};
     if(method==='hash'){if(Entry.engine.state!=='stop')throw Error(`EDITOR_RUNNING: ${Entry.engine.state}`);return {hash:await digest(Entry.exportProject({}))};}
+    if(method==='journal'&&args.requestId){
+      for(const record of [editResults.find(e=>e.requestId===args.requestId),journal.find(e=>e.requestId===args.requestId)])if(record)record.afterHash=args.afterHash;
+      return {noted:true};}
+    // ★작품을 조각으로 나눠 서버가 갖고 있지 않은 조각만 보낸다. 번호는 글 내용에서 나온 64비트 지문과 길이다.
+    const pack=(project,known)=>{const have=new Set(known),blobs=new Map(),tokens=new Map(),out={format:1,sections:[],objects:[],functions:[]};
+      const part=(where,text)=>{let seen=cache.tokens.get(where);
+        if(seen?.text!==text){let a=0xdeadbeef,b=0x41c6ce57;
+          for(let i=0;i<text.length;i++){const c=text.charCodeAt(i);a=Math.imul(a^c,2654435761);a^=a>>>15;b=Math.imul(b^c,1597334677);b^=b>>>13;}
+          seen={text,token:`${(a>>>0).toString(16)}.${(b>>>0).toString(16)}.${text.length.toString(16)}`};}
+        tokens.set(where,seen);
+        if(!have.has(seen.token))blobs.set(seen.token,text);
+        return seen.token;};
+      const codeField={objects:'script',functions:'content'};
+      for(const key of Object.keys(project)){const field=codeField[key];let value=project[key];
+        if(field&&Array.isArray(value))value=value.map((item,i)=>{if(typeof item?.[field]!=='string')return item;
+          out[key].push([i,part(`${key}:${item.id}`,item[field])]);return {...item,[field]:''};});
+        const text=JSON.stringify(value);if(text!==undefined)out.sections.push([key,part(`section:${key}`,text)]);}
+      cache.tokens=tokens;out.blobs=[...blobs];return out;};
+    if(method==='snapshot'){const project=rawExport();
+      // 실행 중이었으면 정지할 때 돌아갈 값(엔진이 실행 시작 때 찍어 둔 값)으로 바꿔, 저장되는 모습과 같게 내보낸다.
+      if(Entry.engine.state!=='stop'){
+        for(const o of project.objects||[]){const snap=Entry.container.getObject(o.id)?.entity?.snapshot_;if(snap&&o.entity)o.entity=clone(snap);}
+        const vc=Entry.variableContainer,live=new Map([...vc.variables_,...vc.lists_].map(v=>[idOf(v),v]));
+        for(const v of project.variables||[]){const snap=live.get(v.id)?.snapshot_;if(snap)Object.assign(v,clone(snap));}}
+      return project&&Array.isArray(args.known)?pack(project,args.known):JSON.stringify(project);}
     if(method==='journal')return {revertedEdits:Entry.engine.state==='stop'?revertedEdits():[]};
     if(method==='control') {
       const s=Entry.engine.state,a=args.action;
@@ -90,6 +166,13 @@ async function entryAuthoringAction(method, args) {
         // ★그림 이름 칸을 고치는 중이면 엔트리가 조용히 장면 전환을 건너뛴다.
         Entry.scene.selectScene(scene);if(Entry.scene.selectedScene.id!==args.sceneId)throw Error('SCENE_NOT_CHANGED: the editor refused to switch; finish the open name edit, then retry');
         return state();
+      }
+      // ★EntryRoot가 작품을 열 때 하는 판 올리기·다시 맞추기를 지금 부른다(바뀌면 EntryRoot가 탭 안에서 작품을 다시 불러옴). 실행 중이면 거절.
+      if(a==='entryroot_reconcile') {
+        stopped();const owner=globalThis[Symbol.for('entryroot.artifact-compiler/1')];
+        if(typeof owner?.reconcileMaterialized!=='function')throw Error('ENTRYROOT_COMPILER_MISSING: EntryRoot extension is not active in this tab');
+        const reconciled=await owner.reconcileMaterialized();
+        return {...state(),reconciled:reconciled===true?'RELOADED':reconciled===false?'UNCHANGED':'FAILED'};
       }
       if(a==='stop'&&s!=='stop') { const b=document.querySelector('button.entryStopButtonWorkspace_w');if(b?.getClientRects().length)b.click();else Entry.engine.toggleStop(); }
       else if(a==='start'&&s==='stop') { const b=document.querySelector('button.entryRunButtonWorkspace_w');if(!b?.getClientRects().length)throw Error('RUN_BUTTON_NOT_VISIBLE');b.click(); }
@@ -178,14 +261,22 @@ async function entryAuthoringAction(method, args) {
       const data=state();
       data.scenes=Entry.scene.getScenes().map(s=>({id:s.id,name:s.name}));
       data.objects=Entry.container.getAllObjects().map(o=>({id:o.id,name:o.name,sceneId:o.scene.id,
-        objectType:o.objectType,threadCount:o.script.toJSON().length,pictures:o.pictures.length,sounds:o.sounds.length,
+        objectType:o.objectType,threadCount:o.script.getThreads().length,pictures:o.pictures.length,sounds:o.sounds.length,
         versions:{script:version('script:'+o.id),pictures:version('pictures:'+o.id),sounds:version('sounds:'+o.id)}}));
       data.messages=Entry.variableContainer.messages_.map(m=>({id:m.id,name:m.name}));
       data.variables=[...Entry.variableContainer.variables_,...Entry.variableContainer.lists_].map(v=>{const m=v.toJSON();return {id:m.id,name:m.name,type:m.variableType,objectId:m.object || null};});
       data.functions=Object.values(Entry.variableContainer.functions_).map(f=>({id:f.id,name:String(f.description || f.id).slice(0,100),version:version('function:'+f.id)}));
       data.revertedEdits=Entry.engine.state==='stop'?revertedEdits():[];
       data.lastEdits=editResults.slice(-5);
-      data.authoringVersion='0.5.0';
+      // EntryRoot 오브젝트 묶기 정리기의 마지막 결과 — 붙여 넣은 플러그인 호출이 묶였는지 보는 읽기 전용 값
+      try{const n=globalThis[Symbol.for('entryroot.owner-normalizer/1')];data.entryRootOwnerNormalizer=n?.facts?JSON.parse(JSON.stringify(n.facts())):null;}catch(e){data.entryRootOwnerNormalizer={error:String(e?.message||e)};}
+      data.undoDepth={undo:Entry.stateManager?.undoStack_?.length??null,redo:Entry.stateManager?.redoStack_?.length??null,
+        ignoring:Entry.stateManager?.isIgnoring?.()??null,restoring:Entry.stateManager?.isRestoring?.()??null,isLoadProject:Entry.isLoadProject??null};
+      // 정리기가 미루는 조건(무시 중·불러오기·실행 중·패키지 작업 중)과 패키지별 마지막 결과를 한 번에 본다
+      try{data.entryRootPackages=[...(Entry.getMainWS?.()?.getBlockMenu?.()?.__entryRootPendingPackages?.values?.()||[])].map(st=>({
+        name:String(st?.plan?.package?.name||st?.plan?.package?.id||''),version:String(st?.plan?.package?.version||''),active:st?.active??null,
+        objectBound:st?.isObjectBound??null,firstUse:st?.lastFirstUseOutcome??null,lifecycle:st?.lastLifecycleOutcome??null}));}catch(e){data.entryRootPackages={error:String(e?.message||e)};}
+      data.authoringVersion='0.6.12';
       return data;
     }
     // ★읽기 전용 저장 진단: 엔트리 사이트 saveProject는 아래 단계 중 하나가 던지면 console.warn만 남기고 서버 요청 없이 끝난다
@@ -240,7 +331,7 @@ async function entryAuthoringAction(method, args) {
       return out;
     }
     if(method==='script') {
-      stopped();const target=args.functionId?Entry.variableContainer.getFunction(args.functionId):object(args.objectId);
+      const target=args.functionId?Entry.variableContainer.getFunction(args.functionId):object(args.objectId);
       if(!target)throw Error('FUNCTION_NOT_FOUND');const code=args.functionId?target.content:target.script;
       const threads=code.toJSON();
       const summarize=b=>({id:b.id,type:b.type,x:b.x,y:b.y,statementLengths:b.statements?.map(t=>t.length) || []});
@@ -260,32 +351,31 @@ async function entryAuthoringAction(method, args) {
         format:'Native blocks from the live editor. Keep unchanged IDs. New blocks may use type, fields keyed by entry_block_schema.paramsKeyMap, and statements.'};
     }
     if(method==='upload') {
-      stopped();const bytes=Uint8Array.from(atob(args.base64),c=>c.charCodeAt(0));
+      const bytes=Uint8Array.from(atob(args.base64),c=>c.charCodeAt(0));
       const form=new FormData();form.append('type','user');form.append('uploadFile0',new File([bytes],args.filename,{type:args.mimeType}));
       const r=await fetch('/rest/picture/upload',{method:'POST',credentials:'same-origin',body:form});const body=await r.json().catch(()=>null),p=body?.uploads?.[0];
       if(!r.ok||!p?.filename||!p.dimension)throw Error(`ASSET_UPLOAD_FAILED: ${r.status}`);
-      return {id:Entry.generateHash(),name:args.filename,filename:p.filename,imageType:p.imageType,dimension:p.dimension,
-        fileurl:`/uploads/${p.filename.slice(0,2)}/${p.filename.slice(2,4)}/image/${p.filename}.${p.imageType}`};
+      return uploadedPicture(p,args.filename);
     }
     if(method==='upload_batch') {
       // Same request as Entry's own multi-file picker: one form with uploadFile0..n. Answers are matched by the sent name; a missing one comes back null.
-      stopped();const form=new FormData();form.append('type','user');
+      const form=new FormData();form.append('type','user');
       args.files.forEach((f,i)=>form.append(`uploadFile${i}`,new File([Uint8Array.from(atob(f.base64),c=>c.charCodeAt(0))],f.filename,{type:f.mimeType})));
       const r=await fetch('/rest/picture/upload',{method:'POST',credentials:'same-origin',body:form});const body=await r.json().catch(()=>null);
       if(!r.ok||!Array.isArray(body?.uploads))throw Error(`ASSET_UPLOAD_FAILED: ${r.status}`);
       const got=body.uploads.filter(p=>p?.filename&&p.dimension),byName=new Map(got.map(p=>[p.name,p]));
       return args.files.map((f,i)=>{const p=byName.get(f.filename)??(byName.has(undefined)&&got.length===args.files.length?got[i]:null);
-        return p?{id:Entry.generateHash(),name:f.filename,filename:p.filename,imageType:p.imageType,dimension:p.dimension,
-          fileurl:`/uploads/${p.filename.slice(0,2)}/${p.filename.slice(2,4)}/image/${p.filename}.${p.imageType}`}:null;});
+        return p?uploadedPicture(p,f.filename):null;});
     }
     if(method==='upload_sound') {
       // Same request shape as the editor's sound popup (file upload): type=user + uploadFile0.
-      stopped();const bytes=Uint8Array.from(atob(args.base64),c=>c.charCodeAt(0));
+      const bytes=Uint8Array.from(atob(args.base64),c=>c.charCodeAt(0));
       const form=new FormData();form.append('type','user');form.append('uploadFile0',new File([bytes],args.filename,{type:'audio/mpeg'}));
       const r=await fetch('/rest/sound/upload',{method:'POST',credentials:'same-origin',body:form});const body=await r.json().catch(()=>null);
       const s=body?.uploads?.[0]||(Array.isArray(body)?body[0]:body);
       if(!r.ok||!s?.filename||!(Number(s.duration)>0))throw Error(`SOUND_UPLOAD_FAILED: ${r.status}`);
-      return {id:Entry.generateHash(),name:args.filename,filename:s.filename,ext:s.ext||'.mp3',duration:Number(s.duration)};
+      const snd=clone(s);snd.name=args.filename;snd.id=Entry.generateHash();snd.ext=snd.ext||'.mp3';snd.duration=Number(snd.duration);
+      const out={};for(const k of entryKeys('sound'))if(snd[k]!==undefined)out[k]=snd[k];return out;
     }
     if(method==='undo') {
       stopped();blockMode();const sm=Entry.stateManager,stack=args.action==='redo'?sm.redoStack_:sm.undoStack_;
@@ -295,7 +385,8 @@ async function entryAuthoringAction(method, args) {
     }
     if(method!=='edit')throw Error('UNKNOWN_AUTHORING_ACTION');
     // ★여기부터 적용·검사까지 await가 없어야 한다. 사용자 조작이 끼어들 틈이 없어 before/after 비교가 이 편집만 본다.
-    stopped();blockMode();const before=exported();
+    // ★사용자가 실행 중이거나 다른 장면·오브젝트를 보고 있어도 편집한다. 실행 중 값은 아래에서 엔진이 정지 때 되돌릴 값에도 넣는다.
+    blockMode();const before=exported();hold();
     // ★목록을 통째로 바꾸는 작업만 버전을 요구한다. 읽은 뒤 사용자가 그 대상을 고쳤으면 덮어써 지우지 않고 거절한다.
     const expectedVersions=args.expectedVersions||{},whole={set_script:'script',set_function:'function',set_pictures:'pictures',set_sounds:'sounds'};
     for(const key of new Set(args.operations.filter(o=>whole[o.action]).map(o=>`${whole[o.action]}:${o.objectId??o.functionId}`)))
@@ -310,17 +401,37 @@ async function entryAuthoringAction(method, args) {
     const claim=id=>{const n=(ids.get(id)||0)+1;if(n>Math.max(1,existing.get(id)||0))throw Error(`DUPLICATE_BLOCK_ID: ${id}`);ids.set(id,n);};
     // ★한 묶음에서 같은 오브젝트를 두 번 고치면 뒤 작업이 앞 작업 결과에 이어지게 한다(각자 편집 전 스크립트에서 시작하면 앞 작업이 사라진다).
     const drafts=new Map();
-    const draft=id=>{if(!drafts.has(id))drafts.set(id,object(id).script.toJSON());return drafts.get(id);};
+    const draft=id=>{if(!drafts.has(id))drafts.set(id,readCode(object(id).script));return drafts.get(id);};
     // ★새 함수의 원형 칸 블록 종류는 함수가 만들어진 뒤에야 Entry.block에 생기므로, 그 함수 머리에서 선언된 것만 미리 허용한다.
     const pendingParamTypes=new Set();
+    // ★엔트리 편집기가 만드는 id는 숫자·소문자 4글자다(utils.js generateHash·generateId). 다른 모양은 사람이 만든 작품에 생기지 않으므로 새로 생기는 id만 그 모양으로 받는다.
+    const HUMAN_ID=/^[0-9a-z]{4}$/;
+    // ★새 코드 묶음에 자리가 없으면 엔트리는 전부 (0,0)에 쌓아 서로 가린다. 사람이 끌어다 놓은 것처럼 이미 있는 묶음 아래 빈자리에 둔다. 이미 있던 묶음 자리는 건드리지 않는다.
+    const threadHeight=t=>t.reduce((h,b)=>h+32+(b.statements||[]).reduce((s,st)=>s+Math.max(24,threadHeight(st))+20,0),0);
+    const placeThreads=(threads,liveIds)=>{const fin=v=>typeof v==='number'&&Number.isFinite(v),W=420,boxes=[],fresh=[];
+      const box=t=>({x:t[0].x,y:t[0].y,r:t[0].x+W,b:t[0].y+threadHeight(t)});
+      for(const t of threads){if(!t?.[0])continue;if(liveIds.has(t[0].id)){if(fin(t[0].x)&&fin(t[0].y))boxes.push(box(t));}else fresh.push(t);}
+      for(const t of fresh){const root=t[0],ok=fin(root.x)&&fin(root.y)&&!boxes.some(o=>{const m=box(t);return m.x<o.r&&o.x<m.r&&m.y<o.b&&o.y<m.b;});
+        if(!ok){const low=boxes.reduce((a,o)=>!a||o.b>a.b?o:a,null);root.x=low?low.x:50;root.y=low?Math.round(low.b+40):50;}
+        boxes.push(box(t));}
+      return threads;};
+    // ★편집기에서 손으로 만든 작품에 잘 안 생기는 글자·이름 모양은 막지 않고 결과의 notes로 알린다(사용자가 일부러 쓴 글일 수 있다).
+    const notes=[];const note=(code,what)=>{if(notes.length<20&&!notes.some(n=>n.code===code&&n.what===what))notes.push({code,what:String(what).slice(0,60)});};
+    const noteText=s=>{if(typeof s!=='string')return;if(/[\u00b7\u2022\u2027]/.test(s))note('MIDDLE_DOT_TEXT',s);if(/\*\*[^*]+\*\*|^#{1,3}\s|\\n/.test(s))note('MARKUP_TEXT',s);if(/[\u00a0\u1680\u2000-\u200b\u202f\u205f\u2060\u3000\ufeff]/.test(s))note('SPECIAL_SPACE_TEXT',s);};
+    const noteName=s=>{if(typeof s!=='string')return;noteText(s);if(s.includes('_'))note('UNDERSCORE_NAME',s);};
+    const humanId=(kind,id,exists)=>{if(exists||HUMAN_ID.test(String(id)))return;throw Error(`ID_NOT_ENTRY_FORMAT: ${kind} ${id}; the Entry editor makes ids of exactly 4 characters [0-9a-z]. Use such an id (block ids may be omitted and are generated)`);};
+    const pictureIds=()=>new Set(Entry.container.getAllObjects().flatMap(o=>o.pictures.map(x=>x.id)));
     function block(input) {
       if(!input||typeof input!=='object'||Array.isArray(input)||typeof input.type!=='string')throw Error('BLOCK_TYPE_REQUIRED');
       if(++count>20000)throw Error('TOO_MANY_BLOCKS');const d=Entry.block[input.type];
-      if(!d&&pendingParamTypes.has(input.type)){const out={id:input.id || Entry.generateHash(),type:input.type,params:[],statements:[]};claim(out.id);return out;}
+      if(!d&&pendingParamTypes.has(input.type)){if(input.id&&!existing.has(input.id))humanId('block',input.id,false);const out={id:input.id || Entry.Utils.generateId(),type:input.type,params:[],statements:[]};claim(out.id);return out;}
       if(!d)throw Error(`UNKNOWN_BLOCK_TYPE: ${input.type}; call entry_block_schema`);
       if(input.fields&&input.params)throw Error(`FIELDS_AND_PARAMS_ARE_EXCLUSIVE: ${input.type}`);
       const out=clone(input);delete out.fields;const definitions=d.params || [];
-      out.id ||= Entry.generateHash();claim(out.id);
+      if(out.id&&!existing.has(out.id))humanId('block',out.id,false);
+      out.id ||= Entry.Utils.generateId();claim(out.id);
+      // ★사람은 모양 바꾸기에 모양 목록을 고른다. 모양 id를 글자로 넣는 건 편집기로는 안 생기는 모양이다.
+      if(input.type==='change_to_some_shape'){const v=(input.params||[])[0];if(v?.type==='text'&&pictureIds().has(String(v.params?.[0])))throw Error(`SHAPE_ID_AS_TEXT: ${out.id}; pick the picture with {type:"get_pictures",params:[pictureId]} instead of a text block holding the picture id`);}
       const defaults=()=>definitions.map((p,i)=>p?.type==='Indicator'||p?.type==='Text'?null:clone(d.def?.params?.[i] ?? p?.value ?? null));
       if(input.fields) {
         const map=d.paramsKeyMap || {};out.params=defaults();
@@ -331,6 +442,7 @@ async function entryAuthoringAction(method, args) {
       if(out.params.length!==definitions.length)throw Error(`BLOCK_PARAM_COUNT: ${input.type} requires ${definitions.length}`);
       out.params=out.params.map((p,i)=> {
         if(p&&typeof p==='object'&&p.type)return block(p);
+        noteText(p);
         const def=definitions[i];
         // ★엔트리는 값 칸의 날값이 참일 때만 숫자 블록으로 감싸고 0·''·false는 기본값 블록(10 등)으로 바꾼다 — 그 셋은 칸의 기본 블록 모양으로 직접 감싼다
         if((def?.type==='Block'||def?.type==='Output')&&(p===0||p===''||p===false)){
@@ -345,6 +457,24 @@ async function entryAuthoringAction(method, args) {
     }
     const operations=args.operations.map(op=> {
       const p=clone(op);
+      if(p.action==='upsert_variable'){humanId('variable',p.model.id,!!liveVariable(p.model.id));noteName(p.model.name);}
+      if(p.action==='upsert_message'){humanId('message',p.id,!!Entry.variableContainer.getMessage(p.id));noteName(p.name);}
+      if(p.action==='upsert_table')humanId('table',p.model.id,!!Entry.DataTable?.getSource(p.model.id));
+      if(p.action==='add_object'){humanId('object',p.id,false);noteName(p.name);}
+      if(p.action==='add_pictures'){const have=new Set((Entry.container.getObject(p.objectId)?.pictures||[]).map(x=>x.id));p.pictures.forEach(x=>{if(x.id!==undefined){if(have.has(x.id))throw Error(`PICTURE_ID_EXISTS: ${x.id}`);humanId('picture',x.id,false);}});}
+      if(p.action==='rekey_variable'){if(!liveVariable(p.id))throw Error(`VARIABLE_NOT_FOUND: ${p.id}`);if(liveVariable(p.newId))throw Error(`VARIABLE_ID_EXISTS: ${p.newId}`);humanId('variable',p.newId,false);if(Entry.engine.state!=='stop')throw Error('REKEY_NEEDS_STOPPED_PROJECT');}
+      if(p.action==='rekey_message'){if(!Entry.variableContainer.getMessage(p.id))throw Error(`MESSAGE_NOT_FOUND: ${p.id}`);if(Entry.variableContainer.getMessage(p.newId))throw Error(`MESSAGE_ID_EXISTS: ${p.newId}`);humanId('message',p.newId,false);}
+      if(p.action==='rekey_object'){if(!Entry.container.getObject(p.objectId))throw Error(`OBJECT_NOT_FOUND: ${p.objectId}`);if(Entry.container.getObject(p.newId))throw Error('OBJECT_ID_EXISTS');humanId('object',p.newId,false);
+        if(Entry.engine.state!=='stop')throw Error('REKEY_NEEDS_STOPPED_PROJECT');}
+      if(p.action==='create_function'){humanId('function',p.model.id,false);
+        for(const v of p.model.localVariables||[])if(!new RegExp(`^${p.model.id}_[0-9a-z]{4}$`).test(v.id))throw Error(`ID_NOT_ENTRY_FORMAT: local variable ${v.id}; Entry makes <functionId>_<4 characters [0-9a-z]>`);
+        (function walk(b){if(!b||typeof b!=='object')return;if(Array.isArray(b))return b.forEach(walk);if(/^(string|boolean)Param_/.test(b.type||'')&&!/^(string|boolean)Param_[0-9a-z]{4}$/.test(b.type))throw Error(`ID_NOT_ENTRY_FORMAT: parameter ${b.type}; Entry makes stringParam_/booleanParam_ + 4 characters [0-9a-z]`);(b.params||[]).forEach(walk);(b.statements||[]).forEach(walk);})(p.model.threads);}
+      if(p.action==='set_pictures'){const o=Entry.container.getObject(p.objectId),live=new Map((o?.pictures||[]).map(x=>[x.id,x]));
+        // ★그림 칸 목록은 엔트리가 저장에 쓰는 Entry.getPicturesJSON에서 읽는다. dimension 안은 width·height·scaleX·scaleY·type과, 같은 id나 같은 파일 그림에 이미 있던 칸만 남긴다.
+        p.pictures=p.pictures.map(pic=>{humanId('picture',pic.id,live.has(pic.id));const old=live.get(pic.id)||[...live.values()].find(x=>x.filename===pic.filename),keep=['width','height','scaleX','scaleY','type',...Object.keys(old?.dimension||{})],out={};
+          for(const k of entryKeys('picture'))if(k!=='dimension'&&pic[k]!==undefined)out[k]=pic[k];
+          if(pic.dimension){out.dimension={};for(const k of Object.keys(pic.dimension))if(keep.includes(k))out.dimension[k]=pic.dimension[k];}return out;});}
+      if(p.action==='set_sounds'){const live=new Set((Entry.container.getObject(p.objectId)?.sounds||[]).map(x=>x.id));p.sounds.forEach(x=>humanId('sound',x.id,live.has(x.id)));}
       if(p.action==='patch_blocks') {
         const current=clone(draft(p.objectId));
         const find=(v,id)=>{if(!v||typeof v!=='object')return null;if(v.id===id&&v.type)return v;
@@ -375,6 +505,9 @@ async function entryAuthoringAction(method, args) {
       }
       if(p.action==='remove_variable'&&!Entry.variableContainer.variables_.concat(Entry.variableContainer.lists_).some(v=>v.toJSON().id===p.id))throw Error(`VARIABLE_NOT_FOUND: ${p.id}`);
       if(p.action==='remove_message'&&!Entry.variableContainer.getMessage(p.id))throw Error(`MESSAGE_NOT_FOUND: ${p.id}`);
+      // ★데이터 테이블: 행마다 열 수가 열 이름 수 이하여야 엔트리 표 읽기 블록이 칸을 찾는다.
+      if(p.action==='upsert_table'){const m=p.model;if(!Array.isArray(m.fields)||!m.fields.length||!Array.isArray(m.data)||m.data.some(r=>!Array.isArray(r)||r.length>m.fields.length))throw Error('TABLE_MODEL_INVALID');}
+      if(p.action==='remove_table'&&!Entry.DataTable?.getSource(p.id))throw Error(`TABLE_NOT_FOUND: ${p.id}`);
       if(p.action==='create_function') {
         const vc=Entry.variableContainer;if(vc.getFunction(p.model.id))throw Error(`FUNCTION_ID_EXISTS: ${p.model.id}`);
         const head=p.model.threads?.[0]?.[0];if(!['function_create','function_create_value'].includes(head?.type))throw Error('FUNCTION_HEADER_REQUIRED: threads[0][0] must be function_create');
@@ -390,16 +523,16 @@ async function entryAuthoringAction(method, args) {
       }
       if(p.action==='remove_function'&&!Entry.variableContainer.getFunction(p.functionId))throw Error(`FUNCTION_NOT_FOUND: ${p.functionId}`);
       if(p.action==='set_script'||p.action==='set_function') {
-        const live=p.action==='set_script'?draft(p.objectId):Entry.variableContainer.getFunction(p.functionId)?.content.toJSON()||[];forCode(live);
+        const fn=p.action==='set_function'&&Entry.variableContainer.getFunction(p.functionId),live=p.action==='set_script'?draft(p.objectId):fn?readCode(fn.content):[];forCode(live);
         // ★바뀌지 않은 스레드는 이미 편집기에 있는 내용이다. 새 블록 규칙으로 다시 재면 없는 함수를 부르는 끊긴 스레드 때문에 다른 곳도 못 고친다.
         const same=new Map(live.map(t=>[t[0]?.id,sorted(t)]));
         p.threads=p.threads.map(t=>{if(same.get(t[0]?.id)!==sorted(t))return t.map(block);for(const [id,n] of countIds(t))for(let i=0;i<n;i++)claim(id);return t;});
-        if(p.action==='set_script')drafts.set(p.objectId,p.threads);
+        if(p.action==='set_script'){placeThreads(p.threads,new Set(live.map(t=>t[0]?.id)));drafts.set(p.objectId,p.threads);}
       }
       if(p.action==='set_function') {
         const f=Entry.variableContainer.getFunction(p.functionId);if(!f)throw Error('FUNCTION_NOT_FOUND');
         const header=v=>sorted(v[0]?.[0]?.params ?? null);
-        const sent=header(p.threads),live=header(f.content.toJSON());
+        const sent=header(p.threads),live=header(readCode(f.content));
         if(sent!==live){let i=0;while(i<sent.length&&sent[i]===live[i])i++;
           throw Error(`FUNCTION_PARAMETERS_CHANGED: preserve the function_create header when editing its body; first difference at ${i}: sent …${sent.slice(Math.max(0,i-60),i+60)}… live …${live.slice(Math.max(0,i-60),i+60)}…`);}
       }
@@ -407,9 +540,18 @@ async function entryAuthoringAction(method, args) {
       if(p.action==='add_object') {
         if(Entry.container.getObject(p.id))throw Error('OBJECT_ID_EXISTS');
         const template=object(p.templateObjectId).toJSON();if(!template.sprite.pictures.length)throw Error('TEMPLATE_REQUIRES_PICTURE');
-        p.model={id:p.id,name:p.name,objectType:'sprite',rotateMethod:template.rotateMethod,scene:Entry.scene.selectedScene.id,
-          sprite:{pictures:template.sprite.pictures.map(pic=>({...pic,id:Entry.generateHash()})),sounds:[]},script:'[]',entity:clone(template.entity)};
+        const scene=p.sceneId?Entry.scene.getSceneById(p.sceneId):Entry.scene.selectedScene;if(!scene)throw Error(`SCENE_NOT_FOUND: ${p.sceneId}`);
+        p.model={id:p.id,name:p.name,objectType:'sprite',rotateMethod:template.rotateMethod,scene:scene.id,
+          sprite:{pictures:template.sprite.pictures.map(pic=>({...pic,id:Entry.Utils.generateId()})),sounds:[]},script:'[]',entity:clone(template.entity)};
         p.model.selectedPictureId=p.model.sprite.pictures[0].id;
+      }
+      // ★편집기 모양 추가와 같은 모델: 서버 응답 칸 중 엔트리 저장 칸만, 줄인 크기(dimension.resized)가 있으면 그것, 종류 기본 png.
+      if(p.action==='add_pictures') {
+        const seen=new Set();p.pictures=p.pictures.map(src=>{const pic=clone(src);if(pic.dimension?.resized)pic.dimension=pic.dimension.resized;pic.imageType=pic.imageType||'png';
+          const out={};for(const k of entryKeys('picture'))if(pic[k]!==undefined)out[k]=pic[k];
+          if(!out.name||!(out.filename||out.fileurl)||!(out.dimension?.width>0&&out.dimension?.height>0))throw Error('PICTURE_MODEL_INVALID: add_pictures takes the models entry_upload_asset(s) return');
+          if(out.fileurl&&!/^\/uploads\/|^https:\/\/playentry\.org\/uploads\//.test(out.fileurl))throw Error('PICTURE_URL_MUST_BE_ENTRY');
+          if(out.id!==undefined){if(seen.has(out.id))throw Error('PICTURE_MODEL_INVALID: duplicate id');seen.add(out.id);}return out;});
       }
       if(p.action==='set_pictures') {
         if(!p.pictures.length)throw Error('PICTURE_REQUIRED');const seen=new Set();
@@ -426,18 +568,27 @@ async function entryAuthoringAction(method, args) {
       return p;
     });
     const vc=Entry.variableContainer,sm=Entry.stateManager;
-    const objectIds=[...new Set(operations.flatMap(o=>o.objectId?[o.objectId]:o.action==='add_object'?[o.id]:[]))];
-    const variableIds=[...new Set(operations.filter(o=>o.action==='upsert_variable').map(o=>o.model.id).concat(operations.filter(o=>o.action==='remove_variable').map(o=>o.id)))];
+    const objectIds=[...new Set(operations.flatMap(o=>o.action==='rekey_object'?[o.objectId,o.newId]:o.objectId?[o.objectId]:o.action==='add_object'?[o.id]:[]))];
+    const rekeyed=new Set(operations.filter(o=>o.action==='rekey_object').map(o=>o.objectId));
+    const variableIds=[...new Set(operations.filter(o=>o.action==='upsert_variable').map(o=>o.model.id).concat(operations.filter(o=>o.action==='remove_variable').map(o=>o.id)).concat([...Entry.variableContainer.variables_,...Entry.variableContainer.lists_].filter(v=>rekeyed.has(v.object_)).map(idOf)).concat(operations.filter(o=>o.action==='rekey_variable').flatMap(o=>[o.id,o.newId])))];
     for(const op of operations.filter(o=>o.action==='remove_object'))for(const v of [...vc.variables_,...vc.lists_])if(v.toJSON().object===op.objectId)variableIds.push(v.toJSON().id);
-    const messageIds=operations.filter(o=>['upsert_message','remove_message'].includes(o.action)).map(o=>o.id);
+    const messageIds=operations.filter(o=>['upsert_message','remove_message'].includes(o.action)).map(o=>o.id).concat(operations.filter(o=>o.action==='rekey_message').flatMap(o=>[o.id,o.newId]));
     const functionIds=operations.filter(o=>o.action==='set_function').map(o=>o.functionId).concat(operations.filter(o=>o.action==='create_function').map(o=>o.model.id)).concat(operations.filter(o=>o.action==='remove_function').map(o=>o.functionId));
+    const tableIds=operations.filter(o=>o.action==='upsert_table').map(o=>o.model.id).concat(operations.filter(o=>o.action==='remove_table').map(o=>o.id));
+    // ★표는 이 편집이 건드리는 것만 읽는다(EntryRoot 물리 표처럼 큰 표를 매번 복사하지 않게).
+    const tableModel=id=>{const t=Entry.DataTable?.getSource(id);return t?{id:t.id,name:t.name,fields:clone(t.fields),data:clone(t.origin||[]),chart:clone(t.chart||[])}:null;};
+    const putTable=(id,model)=>{const dt=Entry.DataTable,t=dt.getSource(id);
+      if(!model){if(t)dt.tables.splice(dt.tables.indexOf(t),1);return;}
+      if(t)t.setArray({chart:clone(model.chart||t.chart||[]),data:clone(model.data),fields:clone(model.fields),name:model.name});
+      else dt.setTables([{id:model.id,name:model.name,fields:clone(model.fields),data:clone(model.data),chart:clone(model.chart||[])}]);};
     const findVariable=liveVariable;
-    const readState=()=>({objects:[...new Set([...Entry.container.getAllObjects().map(o=>o.id),...objectIds])].map(id=>{const o=Entry.container.getObject(id);return {id,model:o?o.toJSON():null};}),
-      variables:[...new Set([...vc.variables_,...vc.lists_].map(v=>v.toJSON().id).concat(variableIds))].map(id=>({id,model:findVariable(id)?.toJSON() || null})),
+    const readState=()=>withCodeCache(()=>({objects:[...new Set([...Entry.container.getAllObjects().map(o=>o.id),...objectIds])].map(id=>{const o=Entry.container.getObject(id);return {id,model:o?o.toJSON():null};}),
+      variables:[...new Set([...vc.variables_,...vc.lists_].map(idOf).concat(variableIds))].map(id=>({id,model:findVariable(id)?.toJSON() || null})),
       messages:[...new Set(vc.messages_.map(m=>m.id).concat(messageIds))].map(id=>{const m=vc.getMessage(id);return {id,model:m?{id:m.id,name:m.name}:null};}),
-      functions:Object.keys(vc.functions_).map(id=>{const f=vc.getFunction(id);return {id,threads:f.content.toJSON(),type:f.type,localVariables:clone(f.localVariables||[]),useLocalVariables:!!f.useLocalVariables};}),
-      order:Entry.container.getAllObjects().map(o=>o.id),variableOrder:vc.variables_.map(v=>v.toJSON().id),listOrder:vc.lists_.map(v=>v.toJSON().id),messageOrder:vc.messages_.map(m=>m.id),
-      selected:Entry.playground.object?.id || null,scene:Entry.scene.selectedScene?.id});
+      functions:Object.keys(vc.functions_).map(id=>{const f=vc.getFunction(id);return {id,content:codeText(f.content),type:f.type,localVariables:clone(f.localVariables||[]),useLocalVariables:!!f.useLocalVariables};}),
+      tables:tableIds.map(id=>({id,model:tableModel(id)})),
+      order:Entry.container.getAllObjects().map(o=>o.id),variableOrder:vc.variables_.map(idOf),listOrder:vc.lists_.map(idOf),messageOrder:vc.messages_.map(m=>m.id),
+      selected:Entry.playground.object?.id || null,scene:Entry.scene.selectedScene?.id}));
     const original=readState();
     // ★지역 변수를 넣으면 엔트리가 그 변수를 선택하며 주인 오브젝트의 장면으로 옮긴다. 편집이 사용자 화면을 옮기지 않게 시작 때 보던 곳으로 되돌린다.
     const stay=view=>{if(vc.selected?.object_)vc.select(vc.selected);const home=Entry.scene.getSceneById(view.scene);if(home&&home.id!==Entry.scene.selectedScene.id)Entry.scene.selectScene(home);};
@@ -473,11 +624,15 @@ async function entryAuthoringAction(method, args) {
         target.forEach((t,i)=>{if(!keep.has(targetKeys[i]))code.createThread(clone(t),i);});return true;});
       if(!done||code.getThreads().map(t=>t.getFirstBlock?.()?.id).join('\n')!==targetKeys.join('\n'))return full();
       orderEvents(code);return 'threads';};
+    // ★엔트리는 변수·함수를 쓰는 블록을 하나 만들거나 지울 때마다 속성 목록 전체를 다시 그린다. 편집 동안은 쉬고 updateViews가 끝에 한 번 그린다.
+    const quietPanel=fn=>{const own=Object.prototype.hasOwnProperty.call(vc,'updateList'),draw=vc.updateList,quiet=()=>{};vc.updateList=quiet;
+      let finished=false;
+      try{fn();finished=true;}finally{if(vc.updateList===quiet){if(own)vc.updateList=draw;else delete vc.updateList;}if(!finished)vc.updateList();}};
     // ★실패 복구는 작업이 일부 실행된 뒤라 지금 화면이 이미 달라져 있다. 그때는 편집 시작 때의 화면을 넘겨받는다.
     function restore(saved,view={selected:Entry.playground.object?.id||null,scene:Entry.scene.selectedScene?.id}) {
-      sm.startIgnore();try {
+      release();sm.startIgnore();try {quietPanel(()=>{
         for(const {id,model} of saved.objects){let o=Entry.container.getObject(id);if(!model){if(o)Entry.container.removeObject(id);continue;}
-          if(o&&JSON.stringify(o.toJSON())===JSON.stringify(model))continue;
+          if(o&&JSON.stringify(withCodeCache(()=>o.toJSON(),[o.script]))===JSON.stringify(model))continue;
           if(!o){const scene=Entry.scene.getSceneById(model.scene);if(!scene)throw Error('RESTORE_SCENE_CHANGED');
             // ★addObjectFunc는 언제나 지금 장면에 넣으므로, 다른 장면 오브젝트는 생성자가 원래 장면 무대에 싣게 한다.
             if(scene.id===Entry.scene.selectedScene.id)Entry.container.addObjectFunc(clone(model),0);else {const back=new Entry.EntryObject(clone(model));Entry.container.objects_.push(back);back.generateView();}
@@ -486,36 +641,40 @@ async function entryAuthoringAction(method, args) {
             o.selectedPicture=o.getPicture(model.selectedPictureId);o.entity.injectModel(o.selectedPicture,clone(model.entity));o.setRotateMethod(model.rotateMethod);putThreads(o.script,JSON.parse(model.script));
           }}
         for(const {id,model} of saved.variables){const v=findVariable(id);if(v&&JSON.stringify(v.toJSON())===JSON.stringify(model))continue;if(model)putVariable(model);else if(v){if(v.toJSON().variableType==='list')vc.removeList(v);else vc.removeVariable(v);}}
+        for(const {id,model} of saved.tables||[])if(JSON.stringify(tableModel(id))!==JSON.stringify(model))putTable(id,model);
         for(const {id,model} of saved.messages){const m=vc.getMessage(id);if(m&&model&&m.name===model.name)continue;if(m)vc.removeMessage(m);if(model)vc.addMessage(clone(model));}
-        for(const {id,threads,type,localVariables,useLocalVariables} of saved.functions){const f=vc.getFunction(id);
-          if(!f){vc.saveFunction(new Entry.Func({id,type,localVariables:clone(localVariables||[]),useLocalVariables,content:JSON.stringify(threads)}));continue;}
-          if(JSON.stringify(f.content.toJSON())===JSON.stringify(threads))continue;f.content.destroyView();f.content.load(threads);f.generateBlock(true);vc.saveFunction(f);}
+        for(const {id,content,type,localVariables,useLocalVariables} of saved.functions){const f=vc.getFunction(id);
+          if(!f){vc.saveFunction(new Entry.Func({id,type,localVariables:clone(localVariables||[]),useLocalVariables,content}));continue;}
+          if(codeText(f.content)===content)continue;f.content.destroyView();f.content.load(JSON.parse(content));f.generateBlock(true);vc.saveFunction(f);}
         for(const id of saved.scoped?functionIds:Object.keys(vc.functions_))if(vc.getFunction(id)&&!saved.functions.some(f=>f.id===id)){if(vc.removeFunction)vc.removeFunction(vc.getFunction(id));else delete vc.functions_[id];}
         const sort=(a,order,getId)=>a.sort((x,y)=>order.indexOf(getId(x))-order.indexOf(getId(y)));
         if(!saved.scoped||reordered)sort(Entry.container.objects_,saved.order,o=>o.id);
-        if(!saved.scoped||variableIds.length){sort(vc.variables_,saved.variableOrder,v=>v.toJSON().id);sort(vc.lists_,saved.listOrder,v=>v.toJSON().id);}
-        if(!saved.scoped||messageIds.length)sort(vc.messages_,saved.messageOrder,m=>m.id);updateViews(view);
+        if(!saved.scoped||variableIds.length){sort(vc.variables_,saved.variableOrder,idOf);sort(vc.lists_,saved.listOrder,idOf);}
+        if(!saved.scoped||messageIds.length)sort(vc.messages_,saved.messageOrder,m=>m.id);});updateViews(view);
       }finally{sm.endIgnore();}
     }
     // ★되돌리기는 편집이 끝난 한참 뒤에 실행되므로 이 편집이 건드린 대상만 되돌린다. 그사이 다른 곳에 생긴 변경을 옛 내용으로 덮으면 안 된다.
     const scoped=saved=>({...saved,scoped:true,objects:saved.objects.filter(o=>objectIds.includes(o.id)),variables:saved.variables.filter(v=>variableIds.includes(v.id)),
       messages:saved.messages.filter(m=>messageIds.includes(m.id)),functions:saved.functions.filter(f=>functionIds.includes(f.id))});
     // ★script.load와 변수·신호 직접 변경은 엔트리 명령을 거치지 않는다. 명령 신호로 바뀐 곳을 찾는 도구(실시간 합작)가 알아채야 옛 내용을 되쓰지 않는다.
-    const announce=()=>{for(const id of functionIds)vc.getFunction(id)?.content.changeEvent?.notify();Entry.commander?.doEvent?.notify('entryMcpEdit',[]);};
+    // ★편집은 startIgnore 안이라 코드 바뀜을 듣는 쪽(EntryRoot 주인 맞추기 등)이 건너뛴다. 끝난 뒤 사용자 편집처럼 오브젝트 코드에도 한 번 알린다.
+    const announce=()=>{for(const id of functionIds)vc.getFunction(id)?.content.changeEvent?.notify();
+      for(const id of objectIds)Entry.container.getObject(id)?.script?.changeEvent?.notify();Entry.commander?.doEvent?.notify('entryMcpEdit',[]);};
     const targets=[...objectIds.map(id=>['object',id]),...variableIds.map(id=>['variable',id]),...messageIds.map(id=>['message',id]),...functionIds.map(id=>['function',id])];
     const beforeParts=new Map(targets.map(t=>[t.join(),parts(...t)]));
     const noteEdit=()=>{for(const e of journal)e.checks=e.checks.filter(c=>!targets.some(([k,i])=>k===c.kind&&i===c.id));journal.splice(0,journal.length,...journal.filter(e=>e.checks.length));
       const checks=targets.flatMap(([kind,id])=>{const was=beforeParts.get(`${kind},${id}`),now=parts(kind,id);
         if(!now)return was?[{kind,id,absent:true}]:[];
-        const before=was?.map(print)??null,after=now.map(print),roots=kind==='object'?now[0].map(t=>t[0]?.id).filter(r=>r&&!was?.[0].some(t=>t[0]?.id===r)):[];
+        const before=was?.prints??null,after=now.prints,roots=kind==='object'?now.roots.filter(r=>r&&!was?.roots.includes(r)):[];
         return before&&before.every((p,i)=>p===after[i])&&!roots.length?[]:[{kind,id,before,after,roots}];});
-      const edit={at:Date.now(),afterHash:null,undone:false,checks};if(checks.length){journal.push(edit);journal.splice(0,Math.max(0,journal.length-30));}return edit;};
+      const edit={at:Date.now(),requestId:args.requestId,afterHash:null,undone:false,checks};if(checks.length){journal.push(edit);journal.splice(0,Math.max(0,journal.length-30));}return edit;};
     // ★사용자가 함수 편집 화면에 열어 둔 함수를 바꾸면 편집 화면의 블록 그림이 사라지고, 그 뒤 팔레트 끌어 놓기가 엔트리 오류로 막힌다
     if(Entry.Func?.isEdit&&functionIds.includes(String(Entry.Func.targetFunc?.id)))throw Error(`FUNCTION_OPEN_IN_EDITOR: ${Entry.Func.targetFunc.id} is open in the user's function editor; ask the user to close it, then retry`);
     const reverted=revertedEdits();
     // ★스레드만 바뀐 편집은 화면에 그 스레드 그림만 더하고 빼므로, 열린 오브젝트 화면 전체를 다시 그리지 않는다.
-    let reinject=operations.some(o=>!['set_script','set_object'].includes(o.action));
-    sm.startIgnore();try {
+    // 사용자가 열어 둔 오브젝트를 고칠 때만 그 작업판을 다시 그린다. 다른 대상 편집이 사용자의 끌기·입력을 끊지 않게 한다.
+    const openId=Entry.playground.object?.id;let reinject=operations.some(o=>!['set_script','set_object'].includes(o.action)&&o.objectId===openId);
+    release();sm.startIgnore();try {quietPanel(()=>{
       for(const op of operations) {
         if(op.action==='set_object'){const o=object(op.objectId);for(const [key,value] of Object.entries(op.properties)){
           const setters={x:'setX',y:'setY',size:'setSize',rotation:'setRotation',direction:'setDirection',visible:'setVisible'};
@@ -529,47 +688,69 @@ async function entryAuthoringAction(method, args) {
           // ★Entry.Func 생성자가 이미 블록 메뉴에 등록하므로 registerFunction을 또 부르면 메뉴에 같은 블록이 두 번 생긴다.
           func.generateBlock?.(true);vc.saveFunction(func);}
         else if(op.action==='remove_function'){const f=vc.getFunction(op.functionId);if(vc.removeFunction)vc.removeFunction(f);else{f.destroy?.();delete vc.functions_[op.functionId];}}
-        else if(op.action==='add_object')Entry.container.addObjectFunc(clone(op.model),0);
+        else if(op.action==='add_object'){if(op.model.scene===Entry.scene.selectedScene.id)Entry.container.addObjectFunc(clone(op.model),0);else {
+          // ★addObjectFunc는 지금 장면에만 넣으므로, 다른 장면은 생성자가 그 장면 무대에 싣게 하고 그 장면 맨 앞에 끼운다(사용자 화면은 그대로).
+          const made=new Entry.EntryObject(clone(op.model)),all=Entry.container.objects_,at=all.findIndex(o=>o.scene?.id===op.model.scene);all.splice(at<0?all.length:at,0,made);made.generateView();}}
         else if(op.action==='remove_object')Entry.container.removeObject(op.objectId);
-        else if(op.action==='order_objects'){const objects=Entry.container.getCurrentObjects();if(objects.length!==op.objectIds.length||new Set(op.objectIds).size!==objects.length||objects.some(o=>!op.objectIds.includes(o.id)))throw Error('ORDER_REQUIRES_EVERY_CURRENT_SCENE_OBJECT_ONCE');op.objectIds.forEach((id,i)=>{const j=Entry.container.getCurrentObjects().findIndex(o=>o.id===id);if(i!==j)Entry.container.moveElement(i,j);});}
+        // ★엔트리는 오브젝트를 지울 때 그 지역 변수도 지운다. 주인을 먼저 새 id로 옮기고, 같은 자리에 같은 모델로 다시 만든다(화면 요소도 새 id로 생긴다).
+        else if(op.action==='rekey_object'){const all=Entry.container.objects_,o=Entry.container.getObject(op.objectId),at=all.indexOf(o),model=o.toJSON();model.id=op.newId;
+          for(const v of [...vc.variables_,...vc.lists_])if(v.object_===op.objectId)v.object_=op.newId;
+          o.destroy();all.splice(at,1);const made=new Entry.EntryObject(clone(model));all.splice(at,0,made);made.generateView();Entry.stage?.sortZorder?.();}
+        else if(op.action==='order_objects'){const sid=op.sceneId||Entry.scene.selectedScene.id;if(!Entry.scene.getSceneById(sid))throw Error(`SCENE_NOT_FOUND: ${sid}`);
+          const all=Entry.container.objects_,slots=[],objects=[];all.forEach((o,i)=>{if(o.scene?.id===sid){slots.push(i);objects.push(o);}});
+          if(objects.length!==op.objectIds.length||new Set(op.objectIds).size!==objects.length||objects.some(o=>!op.objectIds.includes(o.id)))throw Error('ORDER_REQUIRES_EVERY_SCENE_OBJECT_ONCE');
+          // ★열린 장면도 moveElement를 쓰지 않는다: 엔트리루트가 그 번호를 숨은 오브젝트를 뺀 보이는 번호로 바꿔 읽어 순서가 섞인다.
+          //   그 장면 자리에 바로 써 넣고, 원본 moveElement가 하던 목록·무대 갱신은 끝의 updateViews가 한다.
+          op.objectIds.forEach((id,k)=>{all[slots[k]]=objects.find(o=>o.id===id);});}
         else if(op.action==='upsert_variable'){putVariable(op.model);stay(original);}
+        // ★지우고 다시 만들면 목록 맨 앞으로 가서 찾는 순서(속도)가 바뀐다. 제자리에서 id만 바꾼다.
+        else if(op.action==='rekey_variable'){const v=findVariable(op.id);v.setId(op.newId);v.updateView?.();}
+        else if(op.action==='rekey_message'){vc.getMessage(op.id).id=op.newId;}
         else if(op.action==='upsert_message'){const m=vc.getMessage(op.id);if(m)m.name=op.name;else vc.addMessage({id:op.id,name:op.name});}
         else if(op.action==='remove_variable'){const v=findVariable(op.id);if(v.toJSON().variableType==='list')vc.removeList(v);else vc.removeVariable(v);}
         else if(op.action==='remove_message')vc.removeMessage(vc.getMessage(op.id));
-        else if(op.action==='set_pictures'){const o=object(op.objectId);o.pictures=clone(op.pictures);o.selectedPicture=o.getPicture(op.selectedPictureId || op.pictures[0].id);if(!o.selectedPicture)throw Error('SELECTED_PICTURE_NOT_FOUND');o.entity.setImage(o.selectedPicture);Entry.playground.injectPicture(o);}
+        else if(op.action==='upsert_table')putTable(op.model.id,op.model);
+        else if(op.action==='remove_table')putTable(op.id,null);
+        // ★편집기 Playground.addPicture와 같은 순서: 새 id, 그 오브젝트 그림 이름과 겹치면 번호, 목록 칸 만들기, 엔트리 명령 objectAddPicture.
+        else if(op.action==='add_pictures'){const o=object(op.objectId);for(const src of op.pictures){const pic=clone(src);if(!pic.id)pic.id=Entry.generateHash();
+          pic.name=Entry.getOrderedName?Entry.getOrderedName(pic.name,o.pictures):pic.name;Entry.playground.generatePictureElement?.(pic);Entry.do('objectAddPicture',o.id,pic,false);}}
+        else if(op.action==='set_pictures'){const o=object(op.objectId);o.pictures=clone(op.pictures);o.pictures.forEach(x=>{x.objectId=o.id;});o.selectedPicture=o.getPicture(op.selectedPictureId || op.pictures[0].id);if(!o.selectedPicture)throw Error('SELECTED_PICTURE_NOT_FOUND');o.entity.setImage(o.selectedPicture);Entry.playground.injectPicture(o);}
         else if(op.action==='set_sounds'){const o=object(op.objectId),selectedId=o.selectedSound?.id;o.sounds=clone(op.sounds);o.sounds.forEach(s=>Entry.initSound(s));
           o.selectedSound=o.sounds.find(s=>s.id===selectedId)||o.sounds[0];if(Entry.playground.object===o)Entry.playground.injectSound();}
         else throw Error(`UNKNOWN_EDIT_ACTION: ${op.action}`);
-      }
+      }});
       // ★지운 변수·신호를 남은 코드(오브젝트 스크립트·함수)가 아직 쓰면 깨진 블록이 남으므로 거부한다.
       const removedIds=operations.filter(o=>['remove_variable','remove_message'].includes(o.action)).map(o=>o.id).concat(operations.flatMap(o=>o.removedSoundIds||[]));
       // ★작품 전체 코드를 글 하나로 만들지 않고 오브젝트·함수마다 따로 글로 바꿔 찾는다(큰 작품 탭 메모리)
-      const stillUsed=needles=>{const codes=function*(){for(const o of Entry.container.getAllObjects())yield o.script.toJSON();for(const id of Object.keys(vc.functions_))yield vc.getFunction(id).content.toJSON();};
-        for(const code of codes()){const text=JSON.stringify(code);const hit=needles.find(n=>text.includes(JSON.stringify(n)));if(hit!==undefined)return hit;}return undefined;};
+      const stillUsed=needles=>{const codes=function*(){for(const o of Entry.container.getAllObjects())yield o.script;for(const id of Object.keys(vc.functions_))yield vc.getFunction(id).content;};
+        for(const code of codes()){const text=codeText(code);const hit=needles.find(n=>text.includes(JSON.stringify(n)));if(hit!==undefined)return hit;}return undefined;};
+      const removedTables=operations.filter(o=>o.action==='remove_table').map(o=>o.id);
+      if(removedTables.length){const tid=stillUsed(removedTables);if(tid!==undefined)throw Error(`STILL_IN_USE: ${tid}`);}
       if(removedIds.length){const rid=stillUsed(removedIds);if(rid!==undefined)throw Error(`STILL_IN_USE: ${rid}`);}
       const removedFns=operations.filter(o=>o.action==='remove_function').map(o=>o.functionId);
       if(removedFns.length){const fn=stillUsed(removedFns.map(fid=>'func_'+fid));if(fn!==undefined)throw Error(`STILL_IN_USE: ${fn}`);}
       updateViews(original,reinject);
     }catch(error){sm.endIgnore();restore(original,original);return {applied:false,error:String(error.message),rolledBack:same(exported(),before),revertedEdits:reverted};}
-    sm.endIgnore();const after=exported();
+    sm.endIgnore();const after=exported();hold();
     // ★버전은 await 전에 잰다. 그 뒤에 사용자가 고친 것까지 이 편집 결과로 섞지 않는다.
     const versions=Object.fromEntries([...objectIds.flatMap(id=>['script','pictures','sounds'].map(k=>`${k}:${id}`)),...functionIds.map(id=>`function:${id}`)].map(k=>[k,version(k)]).filter(([,v])=>v));
     const paths=(a,b,p='')=>{if(same(a,b))return [];if(!a||!b||typeof a!=='object'||typeof b!=='object')return [p || '/'];return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>paths(a[k],b[k],`${p}/${k}`));};
     const changed=paths(before,after);
-    const reordered=operations.some(o=>['add_object','remove_object','order_objects'].includes(o.action));
+    const reordered=operations.some(o=>['add_object','remove_object','order_objects','rekey_object'].includes(o.action));
     // ★배열 재정렬은 인덱스 diff 대신 ID로 비교한다. 대상 밖 데이터는 그대로여야 한다.
     const untouched=(section,affected)=>{const a=before[section]||[],b=after[section]||[];return a.filter(x=>!affected.includes(x.id)).some(x=>!same(x,b.find(y=>y.id===x.id)))||b.some(x=>!affected.includes(x.id)&&!a.some(y=>y.id===x.id));};
     const unexpected=[];
     if(untouched('objects',objectIds))unexpected.push('objects outside operations');
     // ★편집기에 없는 변수는 EntryRoot 저장 변환이 내보낼 때마다 다시 계산하는 리스트다 — 대상 밖 변경으로 보지 않는다.
-    const liveVariableIds=new Set([...original.variables.filter(v=>v.model).map(v=>v.id),...[...vc.variables_,...vc.lists_].map(v=>v.toJSON().id)]);
+    const liveVariableIds=new Set([...original.variables.filter(v=>v.model).map(v=>v.id),...[...vc.variables_,...vc.lists_].map(idOf)]);
     const derivedVariableIds=[...(before.variables||[]),...(after.variables||[])].map(v=>v.id).filter(id=>!liveVariableIds.has(id));
     if(untouched('variables',[...variableIds,...derivedVariableIds]))unexpected.push('variables outside operations');
     if(untouched('messages',messageIds))unexpected.push('messages outside operations');
     if(untouched('functions',functionIds))unexpected.push('functions outside operations');
+    if(untouched('tables',tableIds))unexpected.push('tables outside operations');
     // ★선택 중인 오브젝트를 지우면 선택이 다른 오브젝트로 옮겨 가는 것이 당연하다.
     const selectedRemoved=operations.some(o=>o.action==='remove_object'&&o.objectId===original.selected);
-    for(const k of Object.keys(before))if(!['objects','variables','messages','functions'].includes(k)&&!(k==='interface'&&selectedRemoved)&&!same(before[k],after[k]))unexpected.push(k);
+    for(const k of Object.keys(before))if(!['objects','variables','messages','functions','tables'].includes(k)&&!(k==='interface'&&selectedRemoved)&&!same(before[k],after[k]))unexpected.push(k);
     if(!reordered&&before.objects.map(o=>o.id).join()!==after.objects.map(o=>o.id).join())unexpected.push('object order');
     for(const id of objectIds) {
       const a=before.objects.find(o=>o.id===id),b=after.objects.find(o=>o.id===id);if(!a||!b)continue;
@@ -577,6 +758,7 @@ async function entryAuthoringAction(method, args) {
       for(const op of relevant){
         if(op.action==='set_script')allowed.push('/script');
         if(op.action==='set_sounds')allowed.push('/sprite/sounds');
+        if(op.action==='add_pictures')allowed.push('/sprite/pictures');
         if(op.action==='set_pictures')allowed.push('/sprite/pictures','/selectedPictureId','/entity/width','/entity/height','/entity/regX','/entity/regY','/entity/scaleX','/entity/scaleY');
         if(op.action==='set_object')for(const k of Object.keys(op.properties)){
           if(k==='name')allowed.push('/name');else if(k==='rotateMethod')allowed.push('/rotateMethod','/entity/rotation');
@@ -586,13 +768,25 @@ async function entryAuthoringAction(method, args) {
       for(const p of paths(a,b))if(!allowed.some(prefix=>p===prefix||p.startsWith(prefix+'/')))unexpected.push(`${id}${p}`);
     }
     if(unexpected.length){restore(original,original);return {applied:false,unexpectedChanges:unexpected,rolledBack:same(exported(),before),revertedEdits:reverted};}
-    function swap(saved,edit){stopped();const inverse=scoped(readState());restore(saved);announce();edit.undone=!edit.undone;const command=sm.addCommand('entry-mcp-edit',null,swap,inverse,edit);return {isPass(value){command.isPass=value;return this;}};}
+    // ★실행 중 편집: 엔트리는 정지할 때 실행 시작 때 찍어 둔 위치·크기·변수 값으로 되돌린다. 이 편집이 바꾼 값만 그 찍어 둔 값에도 넣어 정지 뒤에도 남게 한다.
+    if(Entry.engine.state!=='stop'){
+      for(const id of objectIds){const e=Entry.container.getObject(id)?.entity;if(!e)continue;if(!e.snapshot_){e.takeSnapshot?.();continue;}
+        const a=before.objects.find(x=>x.id===id)?.entity,b=after.objects.find(x=>x.id===id)?.entity;if(b)for(const k of Object.keys(b))if(!a||!same(a[k],b[k]))e.snapshot_[k]=clone(b[k]);}
+      for(const id of variableIds)findVariable(id)?.takeSnapshot?.();
+    }
+    function swap(saved,edit){release();stopped();const inverse=scoped(readState());restore(saved);announce();edit.undone=!edit.undone;const command=sm.addCommand('entry-mcp-edit',null,swap,inverse,edit);return {isPass(value){command.isPass=value;return this;}};}
     // ★엔트리 되돌리기 목록은 크기 제한이 없다. 바뀐 게 없으면 넣지 않고, MCP 항목은 마지막 하나만 남긴다.
-    if(!changed.length)return {applied:true,afterHash:await digest(after,true),versions,changedCount:0,changedPaths:[],undoable:false,unexpectedChanges:[],revertedEdits:reverted};
+    // 조각을 받는 서버는 작품 해시를 직접 잰다. 페이지에서 작품 전체를 다시 재지 않는다.
+    const finish=async()=>{if(!after||!Array.isArray(args.known))return {afterHash:await digest(after,true)};
+      // ★서버의 해시 답은 시간 초과·연결 끊김이면 오지 않는다. 그때만 페이지가 늦게 재서 lastEdits를 채운다.
+      if(args.requestId)setTimeout(()=>{const missing=[editResults.find(e=>e.requestId===args.requestId),journal.find(e=>e.requestId===args.requestId)].filter(e=>e&&!e.afterHash);
+        if(!missing.length)return;const hash=hashJson(after);for(const e of missing)e.afterHash=hash;},8000);
+      return {after:pack(after,args.known)};};
+    if(!changed.length)return {applied:true,...await finish(),versions,notes,changedCount:0,changedPaths:[],undoable:false,unexpectedChanges:[],revertedEdits:reverted};
     sm.undoStack_=sm.undoStack_.filter(c=>c.message!=='entry-mcp-edit');
     // ★addCommand가 변경 알림을 내보내므로 그 전에 announce해야 듣는 쪽이 전체를 다시 읽는다. 기록도 await 앞에서 끝내야 끼어든 변경이 섞이지 않는다.
-    const edit=noteEdit();announce();sm.addCommand('entry-mcp-edit',null,swap,scoped(original),edit);
-    const afterHash=await digest(after,true);edit.afterHash=afterHash;
-    return {applied:true,afterHash,versions,changedCount:changed.length,changedPaths:changed.slice(0,100),undoable:true,unexpectedChanges:[],revertedEdits:reverted};
+    const edit=noteEdit();release();announce();sm.addCommand('entry-mcp-edit',null,swap,scoped(original),edit);
+    const done=await finish();edit.afterHash=done.afterHash??null;
+    return {applied:true,...done,versions,notes,changedCount:changed.length,changedPaths:changed.slice(0,100),undoable:true,unexpectedChanges:[],revertedEdits:reverted};
   }catch(error){return {__entryMcpError:String(error?.message || error)};}
 }

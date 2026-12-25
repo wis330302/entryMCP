@@ -14,10 +14,6 @@ async function entryAction(method, args) {
   const stopped = () => {
     if (Entry.engine.state !== 'stop') throw new Error(`EDITOR_RUNNING: ${Entry.engine.state}`);
   };
-  const stableProject = () => {
-    stopped();
-    return Entry.exportProject({});
-  };
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   if (method === 'status') return {
@@ -82,7 +78,6 @@ async function entryAction(method, args) {
     }
     return { before, offered, after: inspect(), clickMethod: args.click ? 'DOM-click' : null };
   }
-  if (method === 'snapshot') return JSON.stringify(stableProject());
   if (method === 'loadCheckpoint') {
     // ★loadProject만 부르면 같은 id 오브젝트가 더해진다(HARNESS.md) — 비운 뒤 불러온다. 확장(EntryRoot)이 감싼 loadProject를 그대로 탄다.
     stopped();
@@ -103,10 +98,17 @@ async function entryAction(method, args) {
   }
   if (method === 'blockSchema') {
     const definitions = Entry.block || {};
+    // ★플러그인 블록 종류 이름은 번호뿐이라 블록에 보이는 글자(template)로도 찾고 같이 돌려준다
+    const label = (name) => (typeof definitions[name]?.template === 'string' ? definitions[name].template : '');
+    const query = args.query?.toLowerCase();
     const names = Object.keys(definitions).filter((name) => definitions[name] && typeof definitions[name] === 'object'
-      && (!args.query || name.toLowerCase().includes(args.query.toLowerCase()))).sort();
-    if (!args.type) return { total: names.length, types: names.slice(args.offset, args.offset + args.limit),
-      nextOffset: args.offset + args.limit < names.length ? args.offset + args.limit : null };
+      && (!query || name.toLowerCase().includes(query) || label(name).toLowerCase().includes(query))).sort();
+    if (!args.type) {
+      const page = names.slice(args.offset, args.offset + args.limit);
+      return { total: names.length, types: page,
+        templates: Object.fromEntries(page.filter(label).map((name) => [name, label(name)])),
+        nextOffset: args.offset + args.limit < names.length ? args.offset + args.limit : null };
+    }
     const block = definitions[args.type];
     if (!block) return { found: false, type: args.type };
     const seen = new WeakSet();
@@ -118,7 +120,7 @@ async function entryAction(method, args) {
       if (Array.isArray(value)) return value.slice(0, 100).map((item) => safe(item, depth + 1));
       return Object.fromEntries(Object.entries(value).slice(0, 100).map(([key, item]) => [key, safe(item, depth + 1)]));
     };
-    const fields = ['def', 'paramsKeyMap', 'params', 'statements', 'events', 'class', 'syntax', 'color', 'skeleton', 'isFor', 'isNotFor'];
+    const fields = ['template', 'def', 'paramsKeyMap', 'params', 'statements', 'events', 'class', 'syntax', 'color', 'skeleton', 'isFor', 'isNotFor'];
     return { found: true, type: args.type, keys: Object.keys(block),
       definition: safe(Object.fromEntries(fields.filter((key) => key in block).map((key) => [key, block[key]]))) };
   }
@@ -184,7 +186,7 @@ async function handle(method, params) {
   if (!selectedTabId) throw new Error(`ENTRY_TAB_SELECTION_REQUIRED: ${tabs.length} tabs`);
   const result = await chrome.scripting.executeScript({
     target: { tabId: selectedTabId }, world: 'MAIN',
-    func: ['hash','context','script','edit','control','state','preview','upload','upload_batch','upload_sound','undo','journal','diagnose_save','diagnose_run','perf'].includes(method) ? entryAuthoringAction : entryAction,
+    func: ['hash','snapshot','context','script','edit','control','state','preview','upload','upload_batch','upload_sound','undo','journal','diagnose_save','diagnose_run','perf'].includes(method) ? entryAuthoringAction : entryAction,
     args: [method, params],
   });
   const value = result[0]?.result;

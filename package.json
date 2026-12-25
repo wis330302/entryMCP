@@ -6,7 +6,7 @@
   "version": "0.2.0",
   "scripts": {
     "start": "node server_bridge.mjs",
-    "check": "node --check server_bridge.mjs && node --check authoring-tools.mjs && node --check bridge_runtime.mjs && node --check extension/background.js && node --check extension/authoring.js && node --check project.mjs && node --check pair.mjs && node authoring_check.mjs",
+    "check": "node --check server_bridge.mjs && node --check authoring-tools.mjs && node --check bridge_runtime.mjs && node --check extension/background.js && node --check extension/authoring.js && node --check project.mjs && node --check project_transfer.mjs && node --check pair.mjs && node authoring_check.mjs",
     "pair": "node pair.mjs"
   },
   "dependencies": {
